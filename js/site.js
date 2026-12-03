@@ -1,0 +1,978 @@
+/* Storefront interactions. Everything here is enhancement only:
+   the site is fully navigable with JavaScript disabled. */
+(function () {
+  'use strict';
+
+  /* ------------------------------------------------------ mobile drawer
+     The panel is marked role="dialog" aria-modal="true", which tells assistive
+     technology that everything behind it is inert. That promise has to be kept:
+     Tab must cycle inside the panel, and the rest of the page must not be
+     reachable while it is open. */
+  var drawer = document.getElementById('drawer');
+  var openBtn = document.querySelector('[data-open-drawer]');
+  var FOCUSABLE = 'a[href], button:not([disabled]), input, select, textarea, [tabindex]:not([tabindex="-1"])';
+
+  function drawerFocusables() {
+    if (!drawer) return [];
+    return Array.prototype.filter.call(
+      drawer.querySelectorAll(FOCUSABLE),
+      function (el) {
+        return !el.hasAttribute('hidden') && el.getClientRects().length > 0;
+      }
+    );
+  }
+
+  function openDrawer() {
+    if (!drawer) return;
+    drawer.hidden = false;
+    drawer.setAttribute('data-open', 'true');
+    document.body.style.overflow = 'hidden';
+    if (openBtn) {
+      openBtn.setAttribute('aria-expanded', 'true');
+      openBtn.setAttribute('tabindex', '-1');
+    }
+    var first = drawer.querySelector(FOCUSABLE);
+    if (first) first.focus();
+  }
+
+  function closeDrawer() {
+    if (!drawer) return;
+    drawer.setAttribute('data-open', 'false');
+    drawer.hidden = true;
+    document.body.style.overflow = '';
+    if (openBtn) {
+      openBtn.setAttribute('aria-expanded', 'false');
+      openBtn.removeAttribute('tabindex');
+      openBtn.focus();
+    }
+  }
+
+  if (openBtn) openBtn.addEventListener('click', openDrawer);
+  if (drawer) {
+    drawer.addEventListener('click', function (event) {
+      if (event.target.closest('[data-close-drawer]')) closeDrawer();
+    });
+    document.addEventListener('keydown', function (event) {
+      var isOpen = drawer.getAttribute('data-open') === 'true';
+      if (!isOpen) return;
+
+      if (event.key === 'Escape') {
+        closeDrawer();
+        return;
+      }
+
+      if (event.key !== 'Tab') return;
+
+      // Cycle focus within the open panel instead of letting it escape to the
+      // page behind the modal.
+      var items = drawerFocusables();
+      if (!items.length) return;
+
+      var first = items[0];
+      var last = items[items.length - 1];
+      var active = document.activeElement;
+
+      if (event.shiftKey && (active === first || !drawer.contains(active))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (active === last || !drawer.contains(active))) {
+        event.preventDefault();
+        first.focus();
+      }
+    });
+  }
+
+  /* ------------------------------------------------------ product gallery
+     One photo per product today, but the shop will add more, so the controls
+     are real navigation: left/right arrows, swiping on touch, and the arrow
+     keys. Clicking the main image opens it full size. The counter tells the
+     visitor where they are, which matters once a product has several angles. */
+  var gallery = document.querySelector('[data-gallery]');
+  if (gallery) {
+    var mainImage = gallery.querySelector('[data-gallery-image]');
+    var thumbs = Array.prototype.slice.call(gallery.querySelectorAll('[data-thumb]'));
+    var counter = gallery.querySelector('[data-gallery-count]');
+    var index = 0;
+
+    var show = function (next) {
+      if (!thumbs.length || !mainImage) return;
+      // Wrap, so the last photo's right arrow returns to the first.
+      index = ((next % thumbs.length) + thumbs.length) % thumbs.length;
+
+      var src = thumbs[index].getAttribute('data-thumb');
+      mainImage.src = src;
+      mainImage.srcset = '';
+
+      thumbs.forEach(function (thumb, i) {
+        var current = i === index;
+        thumb.setAttribute('aria-current', current ? 'true' : 'false');
+        thumb.setAttribute('aria-selected', current ? 'true' : 'false');
+        // Roving tabindex: the strip is one stop in the tab order, not N.
+        thumb.tabIndex = current ? 0 : -1;
+      });
+
+      if (counter) {
+        counter.textContent = index + 1 + ' / ' + thumbs.length;
+      }
+    };
+
+    var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    var crossfade = function () {
+      if (!mainImage || reduce) return;
+      mainImage.classList.remove('is-changing');
+      // Force a reflow so the animation restarts on a repeat press.
+      void mainImage.offsetWidth;
+      mainImage.classList.add('is-changing');
+    };
+
+    var go = function (next) {
+      crossfade();
+      show(next);
+    };
+
+    thumbs.forEach(function (thumb, i) {
+      thumb.addEventListener('click', function () {
+        go(i);
+        thumb.focus();
+      });
+      // Left/right inside the strip moves between photos.
+      thumb.addEventListener('keydown', function (event) {
+        if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+          event.preventDefault();
+          var step = event.key === 'ArrowRight' ? 1 : -1;
+          go(index + step);
+          if (thumbs[index]) thumbs[index].focus();
+        }
+      });
+    });
+
+    var prev = gallery.querySelector('[data-gallery-prev]');
+    var next = gallery.querySelector('[data-gallery-next]');
+    if (prev) prev.addEventListener('click', function () { go(index - 1); });
+    if (next) next.addEventListener('click', function () { go(index + 1); });
+
+    // Arrow keys anywhere in the gallery, as long as focus is not in a field.
+    gallery.addEventListener('keydown', function (event) {
+      if (event.target.matches('input, textarea, select')) return;
+      if (event.key === 'ArrowRight') { event.preventDefault(); go(index + 1); }
+      if (event.key === 'ArrowLeft') { event.preventDefault(); go(index - 1); }
+    });
+
+    // Swipe on touch. A short horizontal drag is a page turn; a vertical one
+    // is the visitor trying to scroll, so it is ignored.
+    var startX = 0;
+    var startY = 0;
+    var tracking = false;
+    var main = gallery.querySelector('[data-gallery-main]');
+    if (main && thumbs.length > 1) {
+      main.addEventListener('touchstart', function (event) {
+        if (event.touches.length !== 1) return;
+        startX = event.touches[0].clientX;
+        startY = event.touches[0].clientY;
+        tracking = true;
+      }, { passive: true });
+
+      main.addEventListener('touchend', function (event) {
+        if (!tracking) return;
+        tracking = false;
+        var touch = event.changedTouches[0];
+        var dx = touch.clientX - startX;
+        var dy = touch.clientY - startY;
+        if (Math.abs(dx) < 40 || Math.abs(dx) < Math.abs(dy)) return;
+        go(index + (dx < 0 ? 1 : -1));
+      }, { passive: true });
+    }
+
+    // Start with exactly one thumbnail reachable by Tab.
+    show(0);
+  }
+
+  /* ------------------------------------------------------------- the cart
+     The cart lives in localStorage because there is no anonymous session to
+     hold it server-side. That makes it easy to tamper with, which is fine:
+     checkout sends only product ids and quantities, and the server prices every
+     line again from the catalogue. Nothing here is authority.
+     Storage can throw (private mode, quota, disabled cookies), so every access
+     is wrapped and a failure degrades to an empty cart rather than a broken
+     page. */
+  var CART_KEY = 'sharritech.cart.v1';
+
+  var readCart = function () {
+    try {
+      var raw = window.localStorage.getItem(CART_KEY);
+      var parsed = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(parsed)) return [];
+      return parsed
+        .filter(function (line) {
+          return line && typeof line.id === 'string' && Number(line.qty) > 0;
+        })
+        .map(function (line) {
+          return { id: line.id, qty: Math.min(20, Math.trunc(Number(line.qty)) || 1) };
+        });
+    } catch (error) {
+      return [];
+    }
+  };
+
+  var writeCart = function (lines) {
+    try {
+      window.localStorage.setItem(CART_KEY, JSON.stringify(lines));
+    } catch (error) {
+      /* Storage is full or blocked: the cart simply does not persist. */
+    }
+    syncCart();
+  };
+
+  var cartCount = function () {
+    return readCart().reduce(function (sum, line) {
+      return sum + line.qty;
+    }, 0);
+  };
+
+  var money = function (value) {
+    return '€' + (Math.round(Number(value) * 100) / 100).toFixed(2).replace(/\.00$/, '');
+  };
+
+  /** Keep every badge on the page honest after any change. */
+  var syncCart = function () {
+    var total = cartCount();
+    document.querySelectorAll('[data-cart-count]').forEach(function (badge) {
+      badge.textContent = String(total);
+      badge.hidden = total === 0;
+    });
+    document.dispatchEvent(new window.CustomEvent('cart:change', { detail: { count: total } }));
+  };
+
+  var addToCart = function (id, qty) {
+    var lines = readCart();
+    var existing = null;
+    for (var i = 0; i < lines.length; i += 1) {
+      if (lines[i].id === id) existing = lines[i];
+    }
+    if (existing) existing.qty = Math.min(20, existing.qty + qty);
+    else lines.push({ id: id, qty: Math.min(20, qty) });
+    writeCart(lines);
+  };
+
+  var setQty = function (id, qty) {
+    var lines = readCart();
+    var next = [];
+    lines.forEach(function (line) {
+      if (line.id !== id) next.push(line);
+      else if (qty > 0) next.push({ id: id, qty: Math.min(20, qty) });
+    });
+    writeCart(next);
+  };
+
+  /* Add to cart buttons on product pages and cards. */
+  document.addEventListener('click', function (event) {
+    var button = event.target.closest ? event.target.closest('[data-add-to-cart]') : null;
+    if (!button) return;
+    event.preventDefault();
+    addToCart(button.getAttribute('data-id'), 1);
+
+    /* Confirm in place: a silent add leaves the visitor unsure it worked. */
+    var original = button.innerHTML;
+    button.setAttribute('data-added', '1');
+    button.innerHTML = button.getAttribute('data-added-label') || original;
+    window.setTimeout(function () {
+      button.removeAttribute('data-added');
+      button.innerHTML = original;
+    }, 1600);
+  });
+
+  /**
+   * Render the cart and checkout pages.
+   *
+   * Both are server-rendered shells, filled here from localStorage plus a
+   * catalogue lookup. The lookup is a single request for the ids in the cart,
+   * so the page never shows a price the shop did not quote.
+   */
+  var productCache = {};
+
+  var fetchProducts = function (ids) {
+    var missing = ids.filter(function (id) {
+      return !productCache[id];
+    });
+    if (!missing.length) return Promise.resolve(productCache);
+    return fetch('/api/shporta?ids=' + encodeURIComponent(missing.join(',')))
+      .then(function (response) {
+        return response.ok ? response.json() : { products: [] };
+      })
+      .then(function (data) {
+        (data.products || []).forEach(function (product) {
+          productCache[product.id] = product;
+        });
+        return productCache;
+      })
+      .catch(function () {
+        return productCache;
+      });
+  };
+
+  var renderCartPage = function () {
+    var root = document.querySelector('[data-cart-root]');
+    if (!root) return;
+
+    var lines = readCart();
+    var emptyBox = root.querySelector('[data-cart-empty]');
+    var list = root.querySelector('[data-cart-lines]');
+    var summary = root.querySelector('[data-cart-summary]');
+
+    if (!lines.length) {
+      if (emptyBox) emptyBox.hidden = false;
+      if (list) list.hidden = true;
+      if (summary) summary.hidden = true;
+      return;
+    }
+
+    fetchProducts(
+      lines.map(function (line) {
+        return line.id;
+      })
+    ).then(function (cache) {
+      var rows = [];
+      var subtotal = 0;
+
+      lines.forEach(function (line) {
+        var product = cache[line.id];
+        if (!product) return;
+        var total = product.price * line.qty;
+        subtotal += total;
+
+        var row = document.createElement('li');
+        row.className = 'cart-line';
+        row.innerHTML =
+          '<a class="cart-line-media" href="/produkt/' + product.slug + '">' +
+          (product.image ? '<img src="' + product.image + '" alt="" width="88" height="88">' : '') +
+          '</a>' +
+          '<div class="cart-line-body">' +
+          '<a class="cart-line-name" href="/produkt/' + product.slug + '">' + escapeHtml(product.name) + '</a>' +
+          (product.brand ? '<span class="tiny muted">' + escapeHtml(product.brand) + '</span>' : '') +
+          '<div class="cart-qty" role="group" aria-label="Sasia">' +
+          '<button type="button" class="qty-btn" data-qty="-1" data-id="' + product.id + '" aria-label="Hiq një">−</button>' +
+          '<span class="qty-value">' + line.qty + '</span>' +
+          '<button type="button" class="qty-btn" data-qty="1" data-id="' + product.id + '" aria-label="Shto një">+</button>' +
+          '</div>' +
+          '</div>' +
+          '<div class="cart-line-side">' +
+          '<b>' + money(total) + '</b>' +
+          '<button type="button" class="cart-remove" data-remove="' + product.id + '" aria-label="Hiq">×</button>' +
+          '</div>';
+        rows.push(row);
+      });
+
+      list.textContent = '';
+      rows.forEach(function (row) {
+        list.appendChild(row);
+      });
+      list.hidden = false;
+      if (emptyBox) emptyBox.hidden = true;
+      if (summary) summary.hidden = false;
+
+      var countLabel = root.querySelector('[data-cart-count-label]');
+      var subtotalLabel = root.querySelector('[data-cart-subtotal]');
+      var totalLabel = root.querySelector('[data-cart-total]');
+      var total = cartCount();
+      if (countLabel) countLabel.textContent = String(total);
+      if (subtotalLabel) subtotalLabel.textContent = money(subtotal);
+      if (totalLabel) totalLabel.textContent = money(subtotal);
+
+      var checkoutLink = root.querySelector('[data-cart-checkout]');
+      if (checkoutLink) checkoutLink.hidden = !rows.length;
+    });
+  };
+
+  /* Quantity and remove buttons live inside generated markup, so they are
+     handled by delegation on the container rather than bound per row. */
+  document.addEventListener('click', function (event) {
+    var target = event.target.closest ? event.target.closest('[data-qty],[data-remove]') : null;
+    if (!target) return;
+    var id = target.getAttribute('data-id') || target.getAttribute('data-remove');
+    if (target.hasAttribute('data-remove')) {
+      setQty(id, 0);
+      renderCartPage();
+      return;
+    }
+    var lines = readCart();
+    var current = 1;
+    lines.forEach(function (line) {
+      if (line.id === id) current = line.qty;
+    });
+    setQty(id, current + Number(target.getAttribute('data-qty')));
+    renderCartPage();
+  });
+
+  var escapeHtml = function (value) {
+    return String(value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  };
+
+  /* ---------------------------------------------------------- the checkout */
+
+  var renderCheckoutPage = function () {
+    var form = document.querySelector('[data-checkout-form]');
+    if (!form) return;
+
+    var lines = readCart();
+    var list = form.querySelector('[data-checkout-lines]');
+    var totalLabel = form.querySelector('[data-checkout-total]');
+    var hidden = form.querySelector('[data-checkout-lines-input]');
+
+    /* The form posts this: ids and quantities only, never a price. */
+    if (hidden) hidden.value = JSON.stringify(lines);
+
+    /* Pickup or delivery decides which fields are required. Requiredness has to
+       follow the choice, or the browser blocks a pickup with "address needed". */
+    var addressInput = form.querySelector('input[name="address"]');
+    var deliveryBox = form.querySelector('[data-delivery-only]');
+    var pickupBox = form.querySelector('[data-pickup-only]');
+
+    var applyFulfilment = function () {
+      var chosen = form.querySelector('[data-fulfilment]:checked');
+      var delivery = chosen && chosen.value === 'delivery';
+      if (deliveryBox) deliveryBox.hidden = !delivery;
+      if (pickupBox) pickupBox.hidden = delivery;
+      if (addressInput) addressInput.required = Boolean(delivery);
+    };
+    form.querySelectorAll('[data-fulfilment]').forEach(function (radio) {
+      radio.addEventListener('change', applyFulfilment);
+    });
+    applyFulfilment();
+
+    if (!lines.length) {
+      if (list) {
+        list.innerHTML = '<li class="muted tiny">Shporta është bosh.</li>';
+      }
+      var submit = form.querySelector('[data-checkout-submit]');
+      if (submit) submit.disabled = true;
+      return;
+    }
+
+    fetchProducts(
+      lines.map(function (line) {
+        return line.id;
+      })
+    ).then(function (cache) {
+      var subtotal = 0;
+      if (list) list.textContent = '';
+      lines.forEach(function (line) {
+        var product = cache[line.id];
+        if (!product) return;
+        subtotal += product.price * line.qty;
+        if (!list) return;
+        var row = document.createElement('li');
+        row.className = 'cart-line-compact';
+        row.innerHTML =
+          '<span>' + escapeHtml(product.name) + ' <span class="muted">× ' + line.qty + '</span></span>' +
+          '<b>' + money(product.price * line.qty) + '</b>';
+        list.appendChild(row);
+      });
+      if (totalLabel) totalLabel.textContent = money(subtotal);
+    });
+  };
+
+  syncCart();
+  renderCartPage();
+  renderCheckoutPage();
+
+  /* ----------------------------------------------------------- zoom lens
+     Hovering the photo only changes the cursor: a magnifier icon says "you can
+     zoom here", and nothing else happens. The lens appears only after a click
+     (or a tap on a phone), and from then on moving the pointer pans the zoomed
+     view underneath it. Click again to leave.
+
+     Two things keep this cheap. Nothing is painted until the visitor clicks, so
+     merely moving the mouse across a product photo costs one CSS hover rule and
+     no JavaScript at all. Once zoom is on, pointer positions are coalesced into
+     a single requestAnimationFrame - a mouse can fire repositions at well over
+     100 Hz, and repainting a 3x image for each one is what made this stutter.
+     The lens and its contents move by transform, which the compositor can do
+     without touching layout or paint. */
+  var zoomBox = document.querySelector('[data-gallery-main]');
+  var zoomImg = zoomBox && zoomBox.querySelector('[data-gallery-image]');
+
+  if (zoomBox && zoomImg) {
+    var ZOOM = 3;              // magnification
+    var lens = document.createElement('div');
+    lens.className = 'zoom-lens';
+    lens.setAttribute('aria-hidden', 'true');
+    lens.hidden = true;
+
+    var pane = document.createElement('div');
+    pane.className = 'zoom-lens-pane';
+    lens.appendChild(pane);
+    zoomBox.appendChild(lens);
+
+    var hint = zoomBox.querySelector('[data-zoom-hint]');
+    var active = false;
+    var size = 0;          // lens diameter
+    var rect = null;       // cached photo box, remeasured on resize and scroll
+    var pending = null;    // latest pointer position, not yet drawn
+    var frame = 0;         // rAF handle: at most one scheduled at a time
+
+    var measure = function () {
+      rect = zoomBox.getBoundingClientRect();
+      size = Math.round(Math.max(120, Math.min(210, rect.width * 0.52)));
+      lens.style.width = size + 'px';
+      lens.style.height = size + 'px';
+      pane.style.width = Math.round(rect.width * ZOOM) + 'px';
+      pane.style.height = Math.round(rect.height * ZOOM) + 'px';
+      pane.style.backgroundImage = 'url("' + zoomImg.src + '")';
+    };
+
+    var draw = function () {
+      frame = 0;
+      if (!active || !pending || !rect) return;
+
+      // Keep the glass inside the photo so it never shows empty space.
+      var x = Math.min(Math.max(pending.x - rect.left, size / 2), rect.width - size / 2);
+      var y = Math.min(Math.max(pending.y - rect.top, size / 2), rect.height - size / 2);
+
+      lens.style.transform = 'translate3d(' + (x - size / 2) + 'px,' + (y - size / 2) + 'px,0)';
+
+      // The point under the pointer has to land in the middle of the glass.
+      var px = (x / rect.width) * rect.width * ZOOM - size / 2;
+      var py = (y / rect.height) * rect.height * ZOOM - size / 2;
+      var maxX = rect.width * ZOOM - size;
+      var maxY = rect.height * ZOOM - size;
+      pane.style.transform =
+        'translate3d(' + -Math.min(Math.max(px, 0), maxX) + 'px,' +
+        -Math.min(Math.max(py, 0), maxY) + 'px,0)';
+    };
+
+    var schedule = function () {
+      if (frame || !active || !pending) return;
+      frame = window.requestAnimationFrame(draw);
+    };
+
+    var setHint = function () {
+      if (!hint) return;
+      hint.textContent = hint.getAttribute(active ? 'data-label-unlock' : 'data-label-zoom');
+    };
+
+    var enter = function (x, y) {
+      measure();
+      active = true;
+      pending = { x: x, y: y };
+      lens.hidden = false;
+      zoomBox.setAttribute('data-zoom', 'on');
+      setHint();
+      draw();                    // first paint is immediate, not a frame late
+    };
+
+    var exit = function () {
+      active = false;
+      pending = null;
+      lens.hidden = true;
+      zoomBox.removeAttribute('data-zoom');
+      setHint();
+      if (frame) {
+        window.cancelAnimationFrame(frame);
+        frame = 0;
+      }
+    };
+
+    /* Pointer moves do one of two very different things depending on mode.
+       Idle: nothing at all. Zoomed: queue a position and let rAF decide when to
+       spend it, so a burst of events collapses into one draw. */
+    zoomBox.addEventListener('pointermove', function (event) {
+      if (!active) return;
+      pending = { x: event.clientX, y: event.clientY };
+      schedule();
+    }, { passive: true });
+
+    /* On a phone a drag is the pan gesture, so the page must not scroll under
+       it. touch-action handles that natively; preventing the event would need a
+       blocking listener, which is exactly the cost we are avoiding. */
+
+    // A drag across the glass ends in a click on some browsers; that should not
+    // be mistaken for "tap again to close".
+    var touchStart = null;
+    var dragged = false;
+    zoomBox.addEventListener('pointerdown', function (event) {
+      touchStart = { x: event.clientX, y: event.clientY, touch: event.pointerType === 'touch' };
+      dragged = false;
+    }, { passive: true });
+    zoomBox.addEventListener('pointermove', function (event) {
+      if (!touchStart || !touchStart.touch || !active) return;
+      if (Math.abs(event.clientX - touchStart.x) > 12 || Math.abs(event.clientY - touchStart.y) > 12) {
+        dragged = true;
+      }
+    }, { passive: true });
+
+    zoomBox.addEventListener('click', function (event) {
+      // The arrows and thumbnails are controls, not a zoom surface.
+      if (event.target.closest && event.target.closest('button, a')) return;
+      if (event.target !== zoomImg && event.target !== zoomBox) return;
+
+      if (active) {
+        if (dragged) { dragged = false; return; }
+        event.preventDefault();
+        exit();
+        return;
+      }
+      event.preventDefault();
+      enter(event.clientX, event.clientY);
+    });
+
+    // Zoom is a real mode, so it has to be reachable without a pointer at all.
+    zoomImg.setAttribute('tabindex', '0');
+    zoomImg.setAttribute('role', 'button');
+    setHint();
+
+    zoomImg.addEventListener('keydown', function (event) {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      if (active) {
+        exit();
+        return;
+      }
+      measure();
+      enter(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    });
+
+    // Leaving the photo keeps the zoom on, but the cached box is stale after a
+    // scroll or resize, so re-measure when either happens while zoomed.
+    var refresh = function () {
+      if (!active) return;
+      measure();
+      schedule();
+    };
+    window.addEventListener('resize', refresh, { passive: true });
+    window.addEventListener('scroll', refresh, { passive: true });
+  }
+
+  /* ------------------------------------------------- auto-submit selects */
+  document.querySelectorAll('[data-autosubmit]').forEach(function (select) {
+    select.addEventListener('change', function () {
+      if (select.form) select.form.submit();
+    });
+  });
+
+  /* -------------------------------------------------- static catalogue search
+     GitHub Pages has no server, so search runs in the browser over the cards
+     already on the page. On the Node app the form posts normally and this is a
+     no-op, because the request never reaches a page with data-static-form. */
+  var staticForm = document.querySelector('form[data-static-form]');
+  var catalog = document.querySelector('[data-catalog]');
+
+  /* Search from a page that has no catalogue on it — the home page, a product
+     page, the contact page. In the static build there is no server to answer a
+     GET, and the form's own action was stripped, so submitting it reloaded the
+     same page and appeared to do nothing at all. The whole catalogue lives at
+     /produkte.html, so a search from anywhere else is simply a link to it. */
+  var elsewhere = document.querySelector('[data-static-search-target]');
+
+  if (staticForm && !catalog && elsewhere) {
+    var box = staticForm.querySelector('input[name="q"]');
+    var target = elsewhere.getAttribute('data-static-search-target');
+    staticForm.addEventListener('submit', function (event) {
+      event.preventDefault();
+      var term = box ? String(box.value || '').trim() : '';
+      var url = target;
+      if (term) url += '?q=' + encodeURIComponent(term);
+      var lang = staticForm.querySelector('input[name="lang"]');
+      if (term && lang) url += '&lang=' + encodeURIComponent(lang.value);
+      window.location.href = url;
+    });
+  }
+
+  if (staticForm && catalog) {
+    var cards = Array.prototype.slice.call(catalog.querySelectorAll('.product-card'));
+    var empty = catalog.querySelector('[data-catalog-empty]');
+    var counter = catalog.querySelector('[data-catalog-count]');
+
+    function normalise(text) {
+      return String(text || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, ''); // so "kërko" matches "kerko"
+    }
+
+    function applyFilter(term) {
+      var needle = normalise(term.trim());
+      var shown = 0;
+
+      cards.forEach(function (card) {
+        var haystack = normalise(card.textContent);
+        var match = !needle || haystack.indexOf(needle) > -1;
+        card.hidden = !match;
+        if (match) shown += 1;
+      });
+
+      if (empty) empty.hidden = shown !== 0;
+      if (counter) counter.textContent = String(shown);
+
+      // Keep the URL shareable without reloading the page.
+      var url = new URL(window.location.href);
+      if (needle) url.searchParams.set('q', term.trim());
+      else url.searchParams.delete('q');
+      window.history.replaceState({}, '', url);
+    }
+
+    staticForm.addEventListener('submit', function (event) {
+      event.preventDefault();
+      applyFilter(staticForm.querySelector('input[name="q"]').value);
+    });
+
+    var box = staticForm.querySelector('input[name="q"]');
+    if (box) {
+      var timer;
+      box.addEventListener('input', function () {
+        clearTimeout(timer);
+        timer = setTimeout(function () {
+          applyFilter(box.value);
+        }, 140);
+      });
+    }
+
+    // Honour ?q= on load so a shared search link works.
+    var initial = new URLSearchParams(window.location.search).get('q');
+    if (initial) {
+      if (box) box.value = initial;
+      applyFilter(initial);
+    }
+  }
+
+  /* -------------------------------------------------- static enquiry form
+     The static export has no server: GitHub Pages answers a POST to a file
+     with 405 Method Not Allowed, so pressing Send looked like it worked and
+     went nowhere. The build marks those forms data-static-contact and drops a
+     visible notice next to them. Here Send becomes a mailto: draft built from
+     whatever the visitor typed, so their words are not lost. */
+  document.querySelectorAll('form[data-static-contact]').forEach(function (form) {
+    form.addEventListener('submit', function (event) {
+      event.preventDefault();
+
+      var value = function (name) {
+        var field = form.querySelector('[name="' + name + '"]');
+        return field ? String(field.value || '').trim() : '';
+      };
+
+      var body = [
+        value('message'),
+        '',
+        value('name') ? '— ' + value('name') : '',
+        value('phone') ? value('phone') : '',
+        value('email') ? value('email') : '',
+      ]
+        .join('\n')
+        .trim();
+
+      var subject = document.documentElement.lang === 'en'
+        ? 'Enquiry from the SharriTech website'
+        : document.documentElement.lang === 'de'
+        ? 'Anfrage über die SharriTech-Website'
+        : 'Kërkesë nga faqja e SharriTech';
+
+      window.location.href =
+        'mailto:info@sharritech.com?subject=' +
+        encodeURIComponent(subject) +
+        '&body=' +
+        encodeURIComponent(body);
+    });
+  });
+
+  /* --------------------------------------------------- product card depth
+     The shop photos are flat single-angle shots, so there is no real 360 view
+     to show. Instead the card gives a gentle parallax tilt under the pointer,
+     which reads as depth without pretending to be a turntable. Pointer-only:
+     touch devices keep the static image, and reduced-motion users get nothing. */
+  var finePointer = window.matchMedia
+    && window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+  var reducedMotion = window.matchMedia
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  if (finePointer && !reducedMotion) {
+    var MAX_TILT = 7; // degrees; any more and product text starts to warp
+
+    document.querySelectorAll('.product-card .media, .gallery-main').forEach(function (media) {
+      var img = media.querySelector('img');
+      if (!img) return;
+
+      var limit = media.classList.contains('gallery-main') ? 4 : MAX_TILT;
+      var frame = 0;
+
+      function paint(event) {
+        var box = media.getBoundingClientRect();
+        if (!box.width || !box.height) return;
+
+        // -1 … 1, where 0 is dead centre.
+        var px = (event.clientX - box.left) / box.width;
+        var py = (event.clientY - box.top) / box.height;
+        var tx = Math.min(1, Math.max(0, px));
+        var ty = Math.min(1, Math.max(0, py));
+
+        img.style.setProperty('--ry', ((tx - 0.5) * 2 * limit).toFixed(2) + 'deg');
+        img.style.setProperty('--rx', ((0.5 - ty) * 2 * limit * 0.7).toFixed(2) + 'deg');
+        media.style.setProperty('--mx', (tx * 100).toFixed(1) + '%');
+        media.style.setProperty('--my', (ty * 100).toFixed(1) + '%');
+      }
+
+      media.addEventListener('pointermove', function (event) {
+        /* The tilt and the zoom lens are two different readings of the same
+           gesture, and running both at once warps the photo underneath the
+           glass while it pans. Zoom wins: once the visitor has clicked to
+           magnify, the pointer is steering the lens, not tilting the card. */
+        if (media.hasAttribute('data-zoom')) return;
+        if (frame) return;
+        frame = window.requestAnimationFrame(function () {
+          frame = 0;
+          paint(event);
+        });
+      });
+
+      media.addEventListener('pointerleave', function () {
+        if (media.hasAttribute('data-zoom')) return;
+        if (frame) {
+          window.cancelAnimationFrame(frame);
+          frame = 0;
+        }
+        img.style.removeProperty('--rx');
+        img.style.removeProperty('--ry');
+        media.style.removeProperty('--mx');
+        media.style.removeProperty('--my');
+      });
+    });
+  }
+
+  /* -------------------------------------------------- cookie notice */
+  /*
+   * The notice only ever records a choice. Nothing is hidden behind it, and a
+   * visitor who never answers is not treated differently from one who says no —
+   * the banner is shown once, then left alone.
+   */
+  (function cookieNotice() {
+    var notice = document.querySelector('[data-cookie-notice]');
+    if (!notice) return;
+    var KEY = 'sharritech.consent.v1';
+    var stored = null;
+    try {
+      stored = window.localStorage.getItem(KEY);
+    } catch (error) {
+      /* Private mode with storage disabled: still show the notice, just do not
+         remember. Blocking on a failed write would be worse than forgetting. */
+      stored = null;
+    }
+    if (stored) return;
+
+    notice.hidden = false;
+
+    function choose(value) {
+      try {
+        window.localStorage.setItem(KEY, value);
+      } catch (error) {
+        /* Nothing to do: the choice applies to this page view only. */
+      }
+      notice.hidden = true;
+    }
+
+    var accept = notice.querySelector('[data-cookie-accept]');
+    var essential = notice.querySelector('[data-cookie-essential]');
+    if (accept) accept.addEventListener('click', function () { choose('all'); });
+    if (essential) essential.addEventListener('click', function () { choose('essential'); });
+  })();
+
+  /* ------------------------------------------------ nearest branch */
+  /*
+   * Location is asked for only when this button is pressed, and the answer is
+   * used on the device to pick a branch. It is never sent anywhere, never
+   * stored, and nothing on the site depends on it.
+   */
+  document.querySelectorAll('[data-branch-helper]').forEach(function (helper) {
+    var button = helper.querySelector('[data-branch-find]');
+    var result = helper.querySelector('[data-branch-result]');
+    var points = helper.querySelectorAll('[data-branch-point]');
+    if (!button || !result) return;
+
+    /* Haversine, in kilometres. Plenty accurate at the scale of two branches a
+       few kilometres apart, and no library needed. */
+    function distanceKm(lat1, lng1, lat2, lng2) {
+      var R = 6371;
+      var toRad = Math.PI / 180;
+      var dLat = (lat2 - lat1) * toRad;
+      var dLng = (lng2 - lng1) * toRad;
+      var a =
+        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) *
+          Math.sin(dLng / 2) * Math.sin(dLng / 2);
+      return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    }
+
+    function show(text) {
+      result.textContent = text;
+      result.hidden = false;
+    }
+
+    button.addEventListener('click', function () {
+      if (!window.navigator.geolocation) {
+        /* No location support: say which branches exist instead of failing. */
+        show(helper.dataset.labelAll || '');
+        return;
+      }
+      button.disabled = true;
+      show(helper.dataset.labelAsking || '…');
+
+      window.navigator.geolocation.getCurrentPosition(
+        function (position) {
+          button.disabled = false;
+          var best = null;
+          points.forEach(function (point) {
+            var km = distanceKm(
+              position.coords.latitude,
+              position.coords.longitude,
+              Number(point.dataset.lat),
+              Number(point.dataset.lng)
+            );
+            if (!best || km < best.km) best = { km: km, point: point };
+          });
+          if (!best) {
+            show(helper.dataset.labelAll || '');
+            return;
+          }
+          var name = best.point.dataset.name || '';
+          var address = best.point.dataset.address || '';
+          result.textContent = '';
+          var label = document.createElement('strong');
+          label.textContent = helper.dataset.labelNearest || '';
+          var line = document.createElement('div');
+          line.textContent = name + (address ? ' — ' + address : '') +
+            ' (' + best.km.toFixed(1) + ' km)';
+          result.appendChild(label);
+          result.appendChild(line);
+          result.hidden = false;
+        },
+        function () {
+          /* Refused, timed out or unavailable — all the same to us. Show the
+             branches and move on. No second prompt, no nagging. */
+          button.disabled = false;
+          show(helper.dataset.labelDenied || '');
+          var all = document.createElement('ul');
+          all.className = 'branch-all';
+          points.forEach(function (point) {
+            var item = document.createElement('li');
+            item.textContent = (point.dataset.name || '') +
+              (point.dataset.address ? ' — ' + point.dataset.address : '');
+            all.appendChild(item);
+          });
+          result.appendChild(all);
+        },
+        { timeout: 8000, maximumAge: 300000 }
+      );
+    });
+  });
+
+  /* --------------------------------------------------- clear search box */
+  document.querySelectorAll('input[type="search"]').forEach(function (input) {
+    input.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape') {
+        input.value = '';
+        if (input.form && input.value === '') input.form.submit();
+      }
+    });
+  });
+})();
